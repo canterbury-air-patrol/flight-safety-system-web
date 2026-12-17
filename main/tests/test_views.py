@@ -60,6 +60,33 @@ class StatusAPITest(TestCase):
 
         self.assertEqual(response.status_code, 405)
 
+    def test_health_reports_database_failure_to_a_client_with_a_session(self):
+        """
+        A caller holding a session cookie still gets the 503.
+
+        SESSION_SAVE_EVERY_REQUEST makes SessionMiddleware save the session
+        after every response, so with the database gone that save raised and
+        turned the view's 503 into a 500 -- for exactly the clients most
+        likely to be watching (CAP tools/test todo/34).
+        """
+        self.client.login(username='testuser', password='password')
+        failure = OperationalError('database is gone')
+        with patch('main.views.connection.cursor', side_effect=failure), \
+                patch('django.contrib.sessions.backends.db.SessionStore.load', side_effect=failure), \
+                patch('django.contrib.sessions.backends.db.SessionStore.save', side_effect=failure):
+            response = self.client.get(reverse('health'))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.content, b'unavailable\n')
+
+    def test_health_does_not_refresh_a_session(self):
+        """A monitor polling with an operator's cookie must not keep that session alive."""
+        self.client.login(username='testuser', password='password')
+        response = self.client.get(reverse('health'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('sessionid', response.cookies)
+
     def test_all_status_data_unauthenticated(self):
         """Test the all_status_data endpoint rejects unauthenticated requests."""
         url = reverse('all_status_data')
