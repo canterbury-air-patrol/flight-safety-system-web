@@ -24,3 +24,20 @@ take their file's verdict from `vitest run --reporter=json`, or `not-run`
 without one. The default output and the CI step are unchanged.
 
 First run, 2026-12-17: 19 claims across 15 IDs, all passed.
+
+## Review follow-up (PR #875, Sourcery)
+
+- **Skipped Vitest tests counted as passing.** Vitest gives a file `status:
+  "passed"` when some of its tests are `skipped` or `todo` (checked
+  2026-12-18). A file's verdict now comes from its `assertionResults`:
+  `failed` if any failed, `skipped` if any did not run, else `passed`.
+- **Failed suite exited 0.** With `--traceability` the command now writes the
+  artifact and then raises `CommandError` if the Django suite was not
+  successful, so a caller can keep the outcomes and still see the failure.
+- **A crashed run left claims and outcomes from different runs.** Both
+  reports are now built before either is written.
+- **Readers could see half-written JSON.** Both files are written to a
+  temporary file in the same directory and renamed into place.
+- Not changed: concurrent runs sharing a test database. `fss.test_settings`
+  uses in-memory SpatiaLite, and otherwise it is the same as running
+  `manage.py test` twice.

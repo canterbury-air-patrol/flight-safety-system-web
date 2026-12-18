@@ -5,11 +5,15 @@ and frontend claims taking their file's Vitest verdict.
 
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from django.conf import settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import SimpleTestCase
 
 from main.management.commands.satisfies_report import OutcomeRecordingResult, build_traceability, frontend_outcomes, outcomes_from_result
@@ -111,21 +115,84 @@ class BuildTraceabilityTests(SimpleTestCase):
         })
 
 
+def _vitest_file(name, status, *test_statuses):
+    return {'name': name, 'status': status, 'assertionResults': [{'status': test_status} for test_status in test_statuses]}
+
+
 class FrontendOutcomesTests(SimpleTestCase):
     """A Vitest JSON report gives each test file one verdict."""
 
-    def test_file_verdicts_relative_to_the_repo(self):
-        """Passed only when the file passed; files outside the repo are ignored."""
-        base = Path(settings.BASE_DIR).resolve()
-        report = {'testResults': [
-            {'name': str(base / 'frontend' / 'a.test.tsx'), 'status': 'passed'},
-            {'name': str(base / 'frontend' / 'b.test.ts'), 'status': 'failed'},
-            {'name': '/elsewhere/c.test.ts', 'status': 'passed'},
-        ]}
+    def _outcomes(self, report):
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='UTF-8') as handle:
             json.dump(report, handle)
         try:
-            self.assertEqual(frontend_outcomes(handle.name),
-                             {'frontend/a.test.tsx': 'passed', 'frontend/b.test.ts': 'failed'})
+            return frontend_outcomes(handle.name)
         finally:
             Path(handle.name).unlink()
+
+    def test_file_verdicts_relative_to_the_repo(self):
+        """Passed only when every test passed; files outside the repo are ignored."""
+        base = Path(settings.BASE_DIR).resolve()
+        report = {'testResults': [
+            _vitest_file(str(base / 'frontend' / 'a.test.tsx'), 'passed', 'passed', 'passed'),
+            _vitest_file(str(base / 'frontend' / 'b.test.ts'), 'failed', 'passed', 'failed'),
+            _vitest_file('/elsewhere/c.test.ts', 'passed', 'passed'),
+        ]}
+        self.assertEqual(self._outcomes(report), {'frontend/a.test.tsx': 'passed', 'frontend/b.test.ts': 'failed'})
+
+    def test_a_file_vitest_calls_passed_is_not_passing_evidence_if_a_test_did_not_run(self):
+        """Vitest says "passed" for a file with skipped or todo tests; that is not a pass."""
+        base = Path(settings.BASE_DIR).resolve()
+        report = {'testResults': [
+            _vitest_file(str(base / 'frontend' / 'skip.test.ts'), 'passed', 'passed', 'skipped'),
+            _vitest_file(str(base / 'frontend' / 'todo.test.ts'), 'passed', 'passed', 'todo'),
+            _vitest_file(str(base / 'frontend' / 'empty.test.ts'), 'passed'),
+            _vitest_file(str(base / 'frontend' / 'mixed.test.ts'), 'passed', 'skipped', 'failed'),
+        ]}
+        self.assertEqual(self._outcomes(report), {
+            'frontend/skip.test.ts': 'skipped',
+            'frontend/todo.test.ts': 'skipped',
+            'frontend/empty.test.ts': 'skipped',
+            'frontend/mixed.test.ts': 'failed',
+        })
+
+
+_DJANGO_SUITE = 'main.management.commands.satisfies_report.run_django_suite'
+
+
+class CommandTests(SimpleTestCase):
+    """The command's files and exit status in traceability mode."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.output = self.tmp / 'claims.json'
+        self.trace = self.tmp / 'trace.json'
+
+    def _call(self):
+        call_command('satisfies_report', output=str(self.output), traceability=str(self.trace), stdout=io.StringIO())
+
+    def test_a_failing_suite_still_writes_both_files_then_fails(self):
+        """The outcomes are kept, and the caller sees a non-zero exit."""
+        with mock.patch(_DJANGO_SUITE, return_value=({}, False)):
+            with self.assertRaises(CommandError):
+                self._call()
+        self.assertTrue(self.output.exists())
+        self.assertIn('test_ids', json.loads(self.trace.read_text(encoding='UTF-8')))
+
+    def test_a_passing_suite_succeeds(self):
+        """No error when the suite was successful."""
+        with mock.patch(_DJANGO_SUITE, return_value=({}, True)):
+            self._call()
+        self.assertTrue(self.trace.exists())
+
+    def test_a_crashed_run_rewrites_neither_file(self):
+        """A crash before the outcomes exist leaves the old pair together."""
+        self.output.write_text('old claims', encoding='UTF-8')
+        self.trace.write_text('old trace', encoding='UTF-8')
+        with mock.patch(_DJANGO_SUITE, side_effect=RuntimeError('crash')):
+            with self.assertRaises(RuntimeError):
+                self._call()
+        self.assertEqual(self.output.read_text(encoding='UTF-8'), 'old claims')
+        self.assertEqual(self.trace.read_text(encoding='UTF-8'), 'old trace')
+        self.assertEqual(sorted(path.name for path in self.tmp.iterdir()), ['claims.json', 'trace.json'])
