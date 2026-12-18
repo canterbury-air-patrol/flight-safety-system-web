@@ -15,12 +15,14 @@ them. Frontend claims take their file's verdict from a Vitest JSON report
 
 import datetime
 import json
+import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.test.runner import DiscoverRunner
 
 # Matches "// satisfies: TC-WEB-021" or "// satisfies: TC-WEB-020, TC-WEB-021"
@@ -77,7 +79,7 @@ def outcomes_from_result(result):
 
 
 def run_django_suite():
-    """Run the whole Django suite and return {test id: outcome}."""
+    """Run the whole Django suite and return ({test id: outcome}, whether it was successful)."""
     runner = OutcomeRecordingRunner(verbosity=0, interactive=False)
     suite = runner.build_suite()
     runner.setup_test_environment()
@@ -87,7 +89,7 @@ def run_django_suite():
     finally:
         runner.teardown_databases(old_config)
         runner.teardown_test_environment()
-    return outcomes_from_result(result)
+    return outcomes_from_result(result), result.wasSuccessful()
 
 
 def frontend_outcomes(vitest_json):
@@ -96,7 +98,8 @@ def frontend_outcomes(vitest_json):
 
     The `// satisfies:` comments name a file and line, not a test, so a
     frontend claim takes its whole file's verdict: passed only if every
-    test in the file passed.
+    test in the file passed. Vitest calls a file "passed" even when some of
+    its tests were skipped or todo, so the verdict comes from the tests.
     """
     report = json.loads(Path(vitest_json).read_text(encoding='UTF-8'))
     base = Path(settings.BASE_DIR).resolve()
@@ -107,8 +110,26 @@ def frontend_outcomes(vitest_json):
             relative = str(path.relative_to(base))
         except ValueError:
             continue
-        outcomes[relative] = 'passed' if file_result.get('status') == 'passed' else 'failed'
+        outcomes[relative] = _file_verdict(file_result)
     return outcomes
+
+
+def _file_verdict(file_result):
+    """failed if anything failed, skipped if any test did not run, else passed."""
+    statuses = {test.get('status') for test in file_result.get('assertionResults', [])}
+    if file_result.get('status') != 'passed' or 'failed' in statuses:
+        return 'failed'
+    if statuses != {'passed'}:
+        return 'skipped'
+    return 'passed'
+
+
+def _write_atomically(path, text):
+    """Write via a temporary file renamed into place, so no reader sees half a file."""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile('w', encoding='UTF-8', dir=path.parent, prefix=f'.{path.name}.', delete=False) as handle:
+        handle.write(text)
+    os.replace(handle.name, path)
 
 
 def build_traceability(entries, django_outcomes, file_outcomes):
@@ -181,15 +202,23 @@ class Command(BaseCommand):
             'entries': entries,
         }
 
-        output_path = Path(options['output'])
-        output_path.write_text(json.dumps(report, indent=2) + '\n', encoding='UTF-8')
-
-        self.stdout.write(self.style.SUCCESS(f'{len(entries)} satisfies entries across {len(by_tc_id)} TC-WEB-* IDs -> {output_path}'))
-
+        # Build everything before writing anything, so a crash part-way cannot
+        # leave a fresh claims report beside an older run's outcomes.
+        payload = None
+        suite_ok = True
         if options['traceability']:
             file_outcomes = frontend_outcomes(options['vitest_json']) if options['vitest_json'] else {}
-            test_ids = build_traceability(entries, run_django_suite(), file_outcomes)
+            django_outcomes, suite_ok = run_django_suite()
+            test_ids = build_traceability(entries, django_outcomes, file_outcomes)
             payload = {'generated': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'test_ids': test_ids}
+
+        output_path = Path(options['output'])
+        _write_atomically(output_path, json.dumps(report, indent=2) + '\n')
+        self.stdout.write(self.style.SUCCESS(f'{len(entries)} satisfies entries across {len(by_tc_id)} TC-WEB-* IDs -> {output_path}'))
+
+        if payload is not None:
             trace_path = Path(options['traceability'])
-            trace_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='UTF-8')
-            self.stdout.write(self.style.SUCCESS(f'traceability: {len(test_ids)} IDs with outcomes -> {trace_path}'))
+            _write_atomically(trace_path, json.dumps(payload, indent=2) + '\n')
+            self.stdout.write(self.style.SUCCESS(f'traceability: {len(payload["test_ids"])} IDs with outcomes -> {trace_path}'))
+        if not suite_ok:
+            raise CommandError('The Django suite had failures; outcomes were still written.')
