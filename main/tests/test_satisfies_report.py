@@ -8,8 +8,8 @@ import json
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 from django.conf import settings
 from django.core.management import call_command
@@ -174,7 +174,7 @@ class CommandTests(SimpleTestCase):
 
     def test_a_failing_suite_still_writes_both_files_then_fails(self):
         """The outcomes are kept, and the caller sees a non-zero exit."""
-        with mock.patch(_DJANGO_SUITE, return_value=({}, False)):
+        with unittest.mock.patch(_DJANGO_SUITE, return_value=({}, False)):
             with self.assertRaises(CommandError):
                 self._call()
         self.assertTrue(self.output.exists())
@@ -182,7 +182,7 @@ class CommandTests(SimpleTestCase):
 
     def test_a_passing_suite_succeeds(self):
         """No error when the suite was successful."""
-        with mock.patch(_DJANGO_SUITE, return_value=({}, True)):
+        with unittest.mock.patch(_DJANGO_SUITE, return_value=({}, True)):
             self._call()
         self.assertTrue(self.trace.exists())
 
@@ -190,7 +190,7 @@ class CommandTests(SimpleTestCase):
         """A crash before the outcomes exist leaves the old pair together."""
         self.output.write_text('old claims', encoding='UTF-8')
         self.trace.write_text('old trace', encoding='UTF-8')
-        with mock.patch(_DJANGO_SUITE, side_effect=RuntimeError('crash')):
+        with unittest.mock.patch(_DJANGO_SUITE, side_effect=RuntimeError('crash')):
             with self.assertRaises(RuntimeError):
                 self._call()
         self.assertEqual(self.output.read_text(encoding='UTF-8'), 'old claims')
