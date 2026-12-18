@@ -22,3 +22,20 @@ and before `SessionMiddleware`, answers the probe itself. Nothing about the
 probe needs a session, a user or a CSRF check. Two regression tests: the 503
 with a logged-in client while session load/save fail, and no session cookie
 set on a health response.
+
+## Review follow-up (PR #876, Sourcery)
+
+The middleware matched `request.path_info` against `reverse('health')`, so
+two requests still reached `SessionMiddleware`:
+
+- **Mounted under a script prefix.** `reverse()` includes the prefix and
+  `path_info` does not, so nothing matched (and the first request's prefix
+  was cached for all later ones).
+- **`/health` without the slash.** `CommonMiddleware`, which sits after
+  `SessionMiddleware`, redirects it to `/health/`, so the session was saved
+  first: a 500 with the database down, and a refreshed session otherwise.
+
+The middleware now resolves `path_info` the way the URL dispatcher does,
+and answers the slashless form with the same permanent redirect
+`CommonMiddleware` would give (when `APPEND_SLASH` is on), before any
+session is touched.

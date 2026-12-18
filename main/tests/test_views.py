@@ -7,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.gis.geos import Point
 from django.db import OperationalError
 from django.test import Client, TestCase
+from django.test.utils import override_script_prefix
 from django.urls import reverse
 from django.utils import timezone
 from psycopg_pool import PoolTimeout
@@ -85,6 +86,36 @@ class StatusAPITest(TestCase):
         response = self.client.get(reverse('health'))
 
         self.assertEqual(response.status_code, 200)
+        self.assertNotIn('sessionid', response.cookies)
+
+    def _get_health_with_database_gone(self, path, **extra):
+        """GET path as a logged-in client while the database and session store fail."""
+        self.client.login(username='testuser', password='password')
+        failure = OperationalError('database is gone')
+        with patch('main.views.connection.cursor', side_effect=failure), \
+                patch('django.contrib.sessions.backends.db.SessionStore.load', side_effect=failure), \
+                patch('django.contrib.sessions.backends.db.SessionStore.save', side_effect=failure):
+            return self.client.get(path, **extra)
+
+    def test_health_under_a_script_prefix_still_skips_the_session(self):
+        """
+        Mounted under a prefix, reverse() includes it but path_info does not.
+
+        The WSGI handler sets the prefix from SCRIPT_NAME; the test client
+        does not, so set it here the way a deployment would.
+        """
+        with override_script_prefix('/fss/'):
+            response = self._get_health_with_database_gone('/health/', SCRIPT_NAME='/fss')
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.content, b'unavailable\n')
+
+    def test_health_without_the_slash_redirects_without_the_session(self):
+        """CommonMiddleware's slash redirect comes after SessionMiddleware, so answer it first."""
+        response = self._get_health_with_database_gone('/health?probe=1')
+
+        self.assertEqual(response.status_code, 301)
+        self.assertEqual(response['Location'], '/health/?probe=1')
         self.assertNotIn('sessionid', response.cookies)
 
     def test_all_status_data_unauthenticated(self):
